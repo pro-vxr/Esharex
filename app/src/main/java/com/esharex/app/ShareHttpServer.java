@@ -75,7 +75,8 @@ public class ShareHttpServer extends NanoHTTPD {
             if ("/api/unread".equals(uri) && Method.GET.equals(method)) return unreadSummary(session);
             if ("/api/read".equals(uri) && Method.POST.equals(method)) return markRead(session);
             if ("/api/notifications".equals(uri) && Method.GET.equals(method)) return notificationEvents(session);
-            if ("/api/messages".equals(uri) && Method.GET.equals(method)) return json(arrayCopy(messages));
+            if ("/api/messages".equals(uri) && Method.GET.equals(method)) return json(previewArray(messages));
+            if ("/api/message/full".equals(uri) && Method.GET.equals(method)) return messageFull(session);
             if ("/api/chat".equals(uri) && Method.POST.equals(method)) return handleChat(session);
             if ("/api/chat/edit".equals(uri) && Method.POST.equals(method)) return editChatMessage(session);
             if ("/api/dm".equals(uri) && Method.GET.equals(method)) return listDirectMessages(session);
@@ -315,7 +316,7 @@ public class ShareHttpServer extends NanoHTTPD {
             if (seq > cursor && seq <= upperBound && !me.equals(msg.optString("userId"))) {
                 events.put(new JSONObject().put("kind", "general").put("id", msg.optString("id"))
                     .put("sender", msg.optString("username", "General chat"))
-                    .put("text", msg.optString("text", msg.optString("caption", "New attachment")))
+                    .put("text", shortText(msg.optString("text", msg.optString("caption", "New attachment")), 300))
                     .put("timestamp", msg.optLong("timestamp", 0L)).put("eventSeq", seq));
             }
         }
@@ -324,7 +325,7 @@ public class ShareHttpServer extends NanoHTTPD {
             if (seq > cursor && seq <= upperBound && me.equals(msg.optString("to"))) {
                 events.put(new JSONObject().put("kind", "direct").put("id", msg.optString("id"))
                     .put("peer", msg.optString("from")).put("sender", msg.optString("fromName", "Private message"))
-                    .put("text", msg.optString("text", msg.optString("caption", msg.optString("filename", "New attachment"))))
+                    .put("text", shortText(msg.optString("text", msg.optString("caption", msg.optString("filename", "New attachment"))), 300))
                     .put("timestamp", msg.optLong("timestamp", 0L)).put("eventSeq", seq));
             }
         }
@@ -339,7 +340,7 @@ public class ShareHttpServer extends NanoHTTPD {
 
     private Response handleChat(IHTTPSession session) throws Exception {
         JSONObject input = readBody(session);
-        String text = safeMessageText(input.optString("text", ""), 20000);
+        String text = safeMessageText(input.optString("text", ""), 1000000);
         if (text.trim().isEmpty()) return jsonError(Response.Status.BAD_REQUEST, "Message is empty");
         String id = input.optString("userId", "");
         JSONObject user = users.get(id);
@@ -356,7 +357,7 @@ public class ShareHttpServer extends NanoHTTPD {
         JSONObject in = readBody(session);
         String id = in.optString("id", "");
         String userId = in.optString("userId", "");
-        String text = safeMessageText(in.optString("text", ""), 20000);
+        String text = safeMessageText(in.optString("text", ""), 1000000);
         if (id.isEmpty() || userId.isEmpty() || text.trim().isEmpty())
             return jsonError(Response.Status.BAD_REQUEST, "Message ID and text are required");
         for (JSONObject msg : messages) {
@@ -372,7 +373,7 @@ public class ShareHttpServer extends NanoHTTPD {
     }
     private Response sendDirectMessage(IHTTPSession session) throws Exception {
         JSONObject in = readBody(session);
-        String from = in.optString("from",""), to = in.optString("to",""), text = safeMessageText(in.optString("text",""),20000);
+        String from = in.optString("from",""), to = in.optString("to",""), text = safeMessageText(in.optString("text",""),1000000);
         if (from.isEmpty() || to.isEmpty() || from.equals(to) || text.trim().isEmpty()) return jsonError(Response.Status.BAD_REQUEST,"Valid sender, recipient and message are required");
         JSONObject sender = users.get(from), recipient = users.get(to);
         if (sender == null || recipient == null) return jsonError(Response.Status.NOT_FOUND,"User not found");
@@ -392,7 +393,7 @@ public class ShareHttpServer extends NanoHTTPD {
         JSONArray arr = new JSONArray();
         for (JSONObject msg : directMessages) {
             String from=msg.optString("from"), to=msg.optString("to");
-            if ((from.equals(me)&&to.equals(peer))||(from.equals(peer)&&to.equals(me))) arr.put(msg);
+            if ((from.equals(me)&&to.equals(peer))||(from.equals(peer)&&to.equals(me))) arr.put(previewOf(msg));
         }
         return json(arr);
     }
@@ -401,7 +402,7 @@ public class ShareHttpServer extends NanoHTTPD {
         JSONObject in = readBody(session);
         String id = in.optString("id", "");
         String from = in.optString("from", "");
-        String text = safeMessageText(in.optString("text", ""), 20000);
+        String text = safeMessageText(in.optString("text", ""), 1000000);
         if (id.isEmpty() || from.isEmpty() || text.trim().isEmpty())
             return jsonError(Response.Status.BAD_REQUEST, "Message ID and text are required");
         for (JSONObject msg : directMessages) {
@@ -629,6 +630,33 @@ public class ShareHttpServer extends NanoHTTPD {
     }
     private void trim(List<JSONObject> list,int max){while(list.size()>max)list.remove(0);}
     private JSONArray arrayCopy(List<JSONObject> list){JSONArray a=new JSONArray();for(JSONObject o:list)a.put(o);return a;}
+
+    private static final int PREVIEW_LIMIT = 4000;
+    /** Lists carry only the first part of a very long message (keeps polling fast); Read more loads the rest. */
+    private JSONObject previewOf(JSONObject msg) {
+        String text = msg.optString("text", "");
+        if (text.length() <= PREVIEW_LIMIT) return msg;
+        try {
+            JSONObject copy = new JSONObject(msg.toString());
+            copy.put("text", text.substring(0, PREVIEW_LIMIT));
+            copy.put("truncated", true);
+            copy.put("fullLength", text.length());
+            return copy;
+        } catch (Exception e) { return msg; }
+    }
+    private JSONArray previewArray(List<JSONObject> list) { JSONArray a = new JSONArray(); for (JSONObject o : list) a.put(previewOf(o)); return a; }
+    private String shortText(String v, int max) { return v != null && v.length() > max ? v.substring(0, max) : v; }
+
+    private Response messageFull(IHTTPSession session) throws Exception {
+        String id = session.getParms().getOrDefault("id", ""), me = session.getParms().getOrDefault("me", "");
+        for (JSONObject msg : messages) if (id.equals(msg.optString("id"))) return json(new JSONObject().put("text", msg.optString("text", "")));
+        for (JSONObject msg : directMessages) {
+            if (!id.equals(msg.optString("id"))) continue;
+            if (!me.equals(msg.optString("from")) && !me.equals(msg.optString("to"))) return jsonError(Response.Status.FORBIDDEN, "Not your message");
+            return json(new JSONObject().put("text", msg.optString("text", "")));
+        }
+        return jsonError(Response.Status.NOT_FOUND, "Message not found");
+    }
     private String first(Map<String,List<String>> p,String k){List<String> v=p.get(k);return v==null||v.isEmpty()?null:v.get(0);}
     private String safeMessageText(String v, int max) {
         if (v == null) return "";
