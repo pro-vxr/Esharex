@@ -480,12 +480,12 @@ public class ShareHttpServer extends NanoHTTPD {
         if (destination.length() > MAX_UPLOAD_BYTES) { destination.delete(); return jsonError(Response.Status.BAD_REQUEST,"File exceeds the 100 MB limit"); }
         String mime=first(params,"mimeType"); if(mime==null||mime.isEmpty())mime=first(params,"file.type"); if(mime==null||mime.isEmpty())mime="application/octet-stream";
         JSONObject msg=new JSONObject().put("id",UUID.randomUUID().toString()).put("type","file").put("url","/uploads/"+stored+"?filename="+java.net.URLEncoder.encode(original,"UTF-8"))
-            .put("filename",original).put("mime",mime).put("username",safeText(first(params,"username"),32))
-            .put("userId",safeText(first(params,"userId"),80)).put("caption",safeText(first(params,"caption"),500))
+            .put("filename",original).put("mime",mime).put("username",safeText(firstText(params,"username"),32))
+            .put("userId",safeText(first(params,"userId"),80)).put("caption",safeMessageText(firstText(params,"caption"),5000))
             .put("fileSize",destination.length()).put("timestamp",System.currentTimeMillis());
         int mediaW=parseDim(first(params,"mediaW")), mediaH=parseDim(first(params,"mediaH"));
         if (mediaW > 0 && mediaH > 0) msg.put("w", mediaW).put("h", mediaH);
-        String reply=first(params,"replyTo"); if(reply!=null)try{msg.put("replyTo",new JSONObject(reply));}catch(Exception ignored){}
+        String reply=firstText(params,"replyTo"); if(reply!=null)try{msg.put("replyTo",new JSONObject(reply));}catch(Exception ignored){}
         if(to!=null && from!=null) {
             JSONObject sender=users.get(from), recipient=users.get(to);
             msg.put("from",from).put("to",to).put("fromName",sender.optString("name","User"));
@@ -661,6 +661,12 @@ public class ShareHttpServer extends NanoHTTPD {
             return json(new JSONObject().put("text", msg.optString("text", "")));
         }
         return jsonError(Response.Status.NOT_FOUND, "Message not found");
+    }
+    /** Multipart text fields arrive in ASCII, which turns emoji and accents into "?". The page sends an extra URL-encoded copy ("<name>Enc") that keeps them. */
+    private String firstText(Map<String,List<String>> p, String k) {
+        String enc = first(p, k + "Enc");
+        if (enc != null && !enc.isEmpty()) { try { return java.net.URLDecoder.decode(enc, "UTF-8"); } catch (Exception ignored) {} }
+        return first(p, k);
     }
     private String first(Map<String,List<String>> p,String k){List<String> v=p.get(k);return v==null||v.isEmpty()?null:v.get(0);}
     private String safeMessageText(String v, int max) {
