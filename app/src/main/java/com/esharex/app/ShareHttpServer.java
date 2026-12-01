@@ -18,7 +18,7 @@ import java.util.concurrent.atomic.AtomicLong;
 
 public class ShareHttpServer extends NanoHTTPD {
     private final Context context;
-    private final File uploadsDir, dataDir;
+    private final File uploadsDir, dataDir, thumbsDir;
     private final List<JSONObject> messages = new CopyOnWriteArrayList<>();
     private final List<JSONObject> directMessages = new CopyOnWriteArrayList<>();
     private final Map<String, JSONObject> users = new java.util.concurrent.ConcurrentHashMap<>();
@@ -38,6 +38,8 @@ public class ShareHttpServer extends NanoHTTPD {
         this.dataDir = dataDir;
         this.uploadsDir = new File(dataDir, "uploads");
         if (!uploadsDir.exists()) uploadsDir.mkdirs();
+        this.thumbsDir = new File(dataDir, "thumbs");
+        if (!thumbsDir.exists()) thumbsDir.mkdirs();
         messagesFile = new File(dataDir, "messages.json");
         dmFile = new File(dataDir, "direct-messages.json");
         usersFile = new File(dataDir, "users.json");
@@ -85,6 +87,7 @@ public class ShareHttpServer extends NanoHTTPD {
             if ("/api/export/chat".equals(uri) && Method.GET.equals(method)) return exportChat();
             if ("/api/export/dm".equals(uri) && Method.GET.equals(method)) return exportDirectMessages(session);
             if ("/api/upload".equals(uri) && Method.POST.equals(method)) return handleUpload(session);
+            if (uri.startsWith("/uploads/thumb/") && Method.GET.equals(method)) return serveThumb(uri.substring("/uploads/thumb/".length()));
             if (uri.startsWith("/uploads/")) return serveUpload(uri.substring("/uploads/".length()), session);
             if ("/".equals(uri) || "/chat".equals(uri) || "/friends".equals(uri)) return asset("index.html", "text/html; charset=utf-8");
             if (uri.matches("/[A-Za-z0-9._/-]+") && !uri.contains("..")) return asset(uri.substring(1), mimeFor(uri));
@@ -480,6 +483,8 @@ public class ShareHttpServer extends NanoHTTPD {
             .put("filename",original).put("mime",mime).put("username",safeText(first(params,"username"),32))
             .put("userId",safeText(first(params,"userId"),80)).put("caption",safeText(first(params,"caption"),500))
             .put("fileSize",destination.length()).put("timestamp",System.currentTimeMillis());
+        int mediaW=parseDim(first(params,"mediaW")), mediaH=parseDim(first(params,"mediaH"));
+        if (mediaW > 0 && mediaH > 0) msg.put("w", mediaW).put("h", mediaH);
         String reply=first(params,"replyTo"); if(reply!=null)try{msg.put("replyTo",new JSONObject(reply));}catch(Exception ignored){}
         if(to!=null && from!=null) {
             JSONObject sender=users.get(from), recipient=users.get(to);
@@ -745,6 +750,90 @@ public class ShareHttpServer extends NanoHTTPD {
     @Override public void stop() { try { if (usersDirty) saveUsers(); } catch (Exception ignored) {} super.stop(); }
     private synchronized void saveUsers(){usersDirty=false;lastUsersSave=System.currentTimeMillis();JSONArray a=new JSONArray();for(JSONObject u:users.values())a.put(u);File temp=new File(dataDir,"users.json.tmp");try(FileOutputStream o=new FileOutputStream(temp)){o.write(a.toString().getBytes("UTF-8"));o.getFD().sync();}catch(Exception ignored){temp.delete();return;}if(!temp.renameTo(usersFile)){try(FileInputStream in=new FileInputStream(temp);FileOutputStream out=new FileOutputStream(usersFile)){byte[] b=new byte[8192];int n;while((n=in.read(b))!=-1)out.write(b,0,n);}catch(Exception ignored){}temp.delete();}}
     private String readFile(File f)throws Exception{ByteArrayOutputStream o=new ByteArrayOutputStream();try(InputStream in=new FileInputStream(f)){byte[]b=new byte[4096];int n;while((n=in.read(b))!=-1)o.write(b,0,n);}return o.toString("UTF-8");}
+    // ---------- small previews: chats load a ~720px preview instead of the full photo/video ----------
+    private final Object thumbLock = new Object();
+
+    private int parseDim(String v) {
+        try { int n = Integer.parseInt(v == null ? "" : v.trim()); return n >= 1 && n <= 20000 ? n : 0; } catch (Exception e) { return 0; }
+    }
+
+    private Response serveThumb(String rawName) {
+        String name = rawName;
+        int q = name.indexOf('?');
+        if (q >= 0) name = name.substring(0, q);
+        if (!name.matches("[A-Za-z0-9._-]{1,200}") || name.contains("..")) return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Not found");
+        File original = new File(uploadsDir, name);
+        if (!original.isFile()) return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Not found");
+        String lower = name.toLowerCase(java.util.Locale.ROOT);
+        boolean video = lower.endsWith(".mp4") || lower.endsWith(".mov") || lower.endsWith(".webm") || lower.endsWith(".3gp") || lower.endsWith(".mkv") || lower.endsWith(".m4v");
+        boolean png = lower.endsWith(".png");
+        boolean jpeg = lower.endsWith(".jpg") || lower.endsWith(".jpeg");
+        if (!video && !png && !jpeg) return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "No preview");
+        File thumb = new File(thumbsDir, name + (png ? ".png" : ".jpg"));
+        try {
+            synchronized (thumbLock) {
+                if (!thumb.isFile() || thumb.length() == 0) {
+                    android.graphics.Bitmap bmp = video ? videoFrame(original) : decodeScaled(original, 720);
+                    if (bmp == null) return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "No preview");
+                    try (FileOutputStream out = new FileOutputStream(thumb)) {
+                        bmp.compress(png ? android.graphics.Bitmap.CompressFormat.PNG : android.graphics.Bitmap.CompressFormat.JPEG, 82, out);
+                    } finally { bmp.recycle(); }
+                }
+            }
+            Response r = newFixedLengthResponse(Response.Status.OK, png ? "image/png" : "image/jpeg", new FileInputStream(thumb), thumb.length());
+            r.addHeader("Cache-Control", "public, max-age=31536000, immutable");
+            return r;
+        } catch (Throwable e) {     // includes out-of-memory on very large photos
+            thumb.delete();
+            return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "No preview");
+        }
+    }
+
+    private android.graphics.Bitmap decodeScaled(File file, int maxSide) {
+        android.graphics.BitmapFactory.Options bounds = new android.graphics.BitmapFactory.Options();
+        bounds.inJustDecodeBounds = true;
+        android.graphics.BitmapFactory.decodeFile(file.getAbsolutePath(), bounds);
+        int w = bounds.outWidth, h = bounds.outHeight;
+        if (w <= 0 || h <= 0) return null;
+        int sample = 1;
+        while (w / (sample * 2) >= maxSide && h / (sample * 2) >= maxSide) sample *= 2;
+        android.graphics.BitmapFactory.Options opts = new android.graphics.BitmapFactory.Options();
+        opts.inSampleSize = sample;
+        android.graphics.Bitmap bmp = android.graphics.BitmapFactory.decodeFile(file.getAbsolutePath(), opts);
+        if (bmp == null) return null;
+        int degrees = 0;
+        try {
+            android.media.ExifInterface exif = new android.media.ExifInterface(file.getAbsolutePath());
+            int o = exif.getAttributeInt(android.media.ExifInterface.TAG_ORIENTATION, android.media.ExifInterface.ORIENTATION_NORMAL);
+            if (o == android.media.ExifInterface.ORIENTATION_ROTATE_90) degrees = 90;
+            else if (o == android.media.ExifInterface.ORIENTATION_ROTATE_180) degrees = 180;
+            else if (o == android.media.ExifInterface.ORIENTATION_ROTATE_270) degrees = 270;
+        } catch (Exception ignored) {}
+        return scaleAndRotate(bmp, maxSide, degrees);
+    }
+
+    private android.graphics.Bitmap scaleAndRotate(android.graphics.Bitmap bmp, int maxSide, int degrees) {
+        float scale = Math.min(1f, (float) maxSide / Math.max(bmp.getWidth(), bmp.getHeight()));
+        if (scale >= 1f && degrees == 0) return bmp;
+        android.graphics.Matrix matrix = new android.graphics.Matrix();
+        if (scale < 1f) matrix.postScale(scale, scale);
+        if (degrees != 0) matrix.postRotate(degrees);
+        android.graphics.Bitmap out = android.graphics.Bitmap.createBitmap(bmp, 0, 0, bmp.getWidth(), bmp.getHeight(), matrix, true);
+        if (out != bmp) bmp.recycle();
+        return out;
+    }
+
+    private android.graphics.Bitmap videoFrame(File file) {
+        android.media.MediaMetadataRetriever retriever = new android.media.MediaMetadataRetriever();
+        try {
+            retriever.setDataSource(file.getAbsolutePath());
+            android.graphics.Bitmap frame = retriever.getFrameAtTime(200000L, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
+            if (frame == null) frame = retriever.getFrameAtTime();
+            return frame == null ? null : scaleAndRotate(frame, 720, 0);
+        } catch (Exception e) { return null; }
+        finally { try { retriever.release(); } catch (Exception ignored) {} }
+    }
+
     private Response serveUpload(String name, IHTTPSession session) throws Exception {
         if (name.contains("/") || name.contains("\\") || name.contains("..")) {
             return newFixedLengthResponse(Response.Status.BAD_REQUEST, MIME_PLAINTEXT, "Bad filename");
